@@ -7,6 +7,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -36,6 +38,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Assignment
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoGraph
 import androidx.compose.material.icons.rounded.Backup
 import androidx.compose.material.icons.rounded.CalendarMonth
@@ -46,7 +49,7 @@ import androidx.compose.material.icons.rounded.EventNote
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.MoreHoriz
-import androidx.compose.material.icons.rounded.School
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.TrendingUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -92,7 +95,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -105,6 +110,9 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.launch
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 
 private val Ink = Color(0xFF0A0F1C)
 private val Panel = Color(0xFF121B2B)
@@ -171,6 +179,9 @@ private fun TrackerApp(store: TrackerStore) {
     var page by rememberSaveable { mutableStateOf(TrackerPage.HOME) }
     var pendingConfirmation by remember { mutableStateOf<(() -> Unit)?>(null) }
     var confirmationText by remember { mutableStateOf("") }
+    var importCandidates by remember { mutableStateOf<List<TimetableDraft>>(emptyList()) }
+    var showTimetablePreview by remember { mutableStateOf(false) }
+    var recognizingTimetable by remember { mutableStateOf(false) }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
@@ -204,9 +215,71 @@ private fun TrackerApp(store: TrackerStore) {
             }
         }
     }
+    val timetablePhotoLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            recognizingTimetable = true
+            try {
+                val image = InputImage.fromFilePath(context, uri)
+                val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+                recognizer.process(image)
+                    .addOnSuccessListener { result ->
+                        val lines = result.textBlocks.flatMap { it.lines }.mapNotNull { line ->
+                            line.boundingBox?.let { bounds ->
+                                OcrTextLine(line.text, bounds.left, bounds.top, bounds.right, bounds.bottom)
+                            }
+                        }
+                        importCandidates = TimetableOcrParser.parse(lines)
+                        showTimetablePreview = true
+                    }
+                    .addOnFailureListener { error ->
+                        scope.launch {
+                            snackbar.showSnackbar("Timetable photo could not be read: ${error.message ?: "OCR failed"}")
+                        }
+                    }
+                    .addOnCompleteListener {
+                        recognizer.close()
+                        recognizingTimetable = false
+                    }
+            } catch (error: Exception) {
+                recognizingTimetable = false
+                scope.launch {
+                    snackbar.showSnackbar("Timetable photo could not be opened: ${error.message ?: "image error"}")
+                }
+            }
+        }
+    }
 
     fun announce(message: String) {
         scope.launch { snackbar.showSnackbar(message) }
+    }
+
+    fun saveImportedTimetable(drafts: List<TimetableDraft>): Boolean {
+        val latest = data ?: return false
+        val additions = drafts.mapIndexed { index, draft ->
+            TimetableEntry(
+                id = System.currentTimeMillis() + index,
+                subject = draft.subject,
+                day = draft.day,
+                start = draft.start,
+                end = draft.end,
+                note = ""
+            )
+        }
+        val merged = TimetableOperations.merge(latest.timetable, additions)
+        val addedCount = merged.size - latest.timetable.size
+        return try {
+            val updated = latest.copy(timetable = merged)
+            store.save(updated)
+            data = updated
+            showTimetablePreview = false
+            announce("$addedCount timetable ${if (addedCount == 1) "class" else "classes"} added; existing entries were kept.")
+            true
+        } catch (error: Exception) {
+            announce(error.message ?: "Could not save the imported timetable.")
+            false
+        }
     }
 
     fun reload() {
@@ -285,6 +358,11 @@ private fun TrackerApp(store: TrackerStore) {
                         },
                         onExport = { exportLauncher.launch("s6-student-tracker-backup.json") },
                         onImport = { importLauncher.launch(arrayOf("application/json", "text/*")) },
+                        onPickTimetablePhoto = {
+                            timetablePhotoLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
                         onReset = {
                             confirmationText = "Erase all attendance, marks, timetable and task data? This cannot be undone."
                             pendingConfirmation = {
@@ -306,6 +384,28 @@ private fun TrackerApp(store: TrackerStore) {
                 }
             }
         }
+    }
+
+    if (recognizingTimetable) {
+        AlertDialog(
+            onDismissRequest = {},
+            text = {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                    CircularProgressIndicator(color = Primary, modifier = Modifier.size(24.dp))
+                    Text("Reading timetable on this device…", color = TextMain)
+                }
+            },
+            confirmButton = {},
+            containerColor = PanelRaised,
+            textContentColor = TextMain
+        )
+    }
+    if (showTimetablePreview) {
+        TimetableImportPreviewDialog(
+            initial = importCandidates,
+            onDismiss = { showTimetablePreview = false },
+            onSave = ::saveImportedTimetable
+        )
     }
 
     pendingConfirmation?.let { action ->
@@ -337,15 +437,20 @@ private fun TrackerTopBar(title: String, subtitle: String?) {
             Column(verticalArrangement = Arrangement.Center) {
                 if (subtitle != null) {
                     Text(subtitle, style = MaterialTheme.typography.labelSmall, color = Primary, letterSpacing = 1.sp)
-                    Text("Student Tracker", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                    Text("S6 Student Tracker", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                 } else {
                     Text(title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
                 }
             }
         },
         navigationIcon = {
-            Surface(shape = RoundedCornerShape(14.dp), color = PanelRaised, modifier = Modifier.padding(start = 16.dp, end = 12.dp)) {
-                Icon(Icons.Rounded.School, contentDescription = "Student Tracker", tint = Primary, modifier = Modifier.padding(9.dp).size(22.dp))
+            Surface(shape = RoundedCornerShape(14.dp), color = Color(0xFF0B1F4A), modifier = Modifier.padding(start = 16.dp, end = 12.dp)) {
+                Image(
+                    painter = painterResource(R.drawable.s6_logo_mark),
+                    contentDescription = "S6 Student Tracker logo",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.padding(4.dp).size(30.dp)
+                )
             }
         },
         colors = androidx.compose.material3.TopAppBarDefaults.topAppBarColors(containerColor = Ink, titleContentColor = TextMain),
@@ -386,6 +491,7 @@ private fun TrackerScreen(
     onData: (TrackerData) -> Unit,
     onExport: () -> Unit,
     onImport: () -> Unit,
+    onPickTimetablePhoto: () -> Unit,
     onReset: () -> Unit,
     onConfirmDelete: (String, () -> Unit) -> Unit
 ) {
@@ -395,7 +501,12 @@ private fun TrackerScreen(
         TrackerPage.MARKS -> MarksScreen(data, onData)
         TrackerPage.SUBJECTS -> SubjectsScreen(data)
         TrackerPage.MORE -> MoreScreen(onPage)
-        TrackerPage.TIMETABLE -> TimetableScreen(data, onData, onConfirmDelete)
+        TrackerPage.TIMETABLE -> TimetableScreen(
+            data,
+            onData,
+            onConfirmDelete,
+            onPickTimetablePhoto
+        )
         TrackerPage.REPORTS -> ReportsScreen(data)
         TrackerPage.TASKS -> TasksScreen(data, onData, onConfirmDelete)
         TrackerPage.BACKUP -> BackupScreen(onExport, onImport, onReset)
@@ -887,38 +998,114 @@ private fun MoreScreen(onPage: (TrackerPage) -> Unit) {
 private fun TimetableScreen(
     data: TrackerData,
     onData: (TrackerData) -> Unit,
-    confirmDelete: (String, () -> Unit) -> Unit
+    confirmDelete: (String, () -> Unit) -> Unit,
+    pickPhoto: () -> Unit
 ) {
     var showForm by remember { mutableStateOf(false) }
+    var weekStart by rememberSaveable { mutableStateOf(TimetableOperations.mondayOfWeek(today())) }
+    val weekDates = remember(weekStart) { TimetableOperations.datesForWeek(weekStart) }
     ResponsiveList {
         item { PageIntro("WEEKLY PLAN", "Timetable", "Your Monday–Saturday classes, in one calm view.") }
-        item { Button(onClick = { showForm = true }, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Rounded.CalendarMonth, null); Spacer(Modifier.width(8.dp)); Text("Add timetable class") } }
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                FilledTonalButton(onClick = pickPhoto, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Rounded.PhotoLibrary, null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Import timetable photo")
+                }
+                Button(onClick = { showForm = true }, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Rounded.CalendarMonth, null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Add timetable class")
+                }
+            }
+        }
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(onClick = { weekStart = TimetableOperations.shiftDate(weekStart, -7) }) { Text("‹ Previous") }
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("CLASS WEEK", color = Primary, style = MaterialTheme.typography.labelSmall)
+                    Text("$weekStart – ${weekDates["Saturday"]}", color = TextMain, style = MaterialTheme.typography.labelMedium)
+                }
+                TextButton(onClick = { weekStart = TimetableOperations.shiftDate(weekStart, 7) }) { Text("Next ›") }
+            }
+        }
         items(SemesterSubjects.days) { day ->
             val classes = data.timetable.filter { it.day == day }.sortedBy { it.start }
+            val date = weekDates[day] ?: weekStart
             CardBlock {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
-                        Text(day, color = TextMain, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Column {
+                            Text(day, color = TextMain, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                            Text(date, color = TextMuted, style = MaterialTheme.typography.labelSmall)
+                        }
                         Text("${classes.size} ${if (classes.size == 1) "class" else "classes"}", color = TextMuted, style = MaterialTheme.typography.labelSmall)
                     }
                     if (classes.isEmpty()) {
                         Text("Nothing scheduled. Add a class when you’re ready.", color = TextMuted, style = MaterialTheme.typography.bodySmall)
                     } else classes.forEachIndexed { index, item ->
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text(item.start, color = Primary, style = MaterialTheme.typography.labelMedium)
-                                Text(item.end, color = TextMuted, style = MaterialTheme.typography.labelSmall)
-                            }
-                            Divider(Modifier.height(35.dp).width(2.dp), color = Primary.copy(alpha = .6f))
-                            Column(Modifier.weight(1f)) {
-                                Text(subjectName(item.subject), color = TextMain, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                                if (item.note.isNotBlank()) Text(item.note, color = TextMuted, style = MaterialTheme.typography.labelSmall)
-                            }
-                            IconButton(onClick = {
-                                confirmDelete("Remove this timetable class?") {
-                                    onData(data.copy(timetable = data.timetable.filterNot { it.id == item.id }.toMutableList()))
+                        val occurrence = TimetableOperations.occurrenceKey(item, date)
+                        val attendance = data.attendance.firstOrNull { it.occurrenceKey == occurrence }
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text(item.start, color = Primary, style = MaterialTheme.typography.labelMedium)
+                                    Text(item.end, color = TextMuted, style = MaterialTheme.typography.labelSmall)
                                 }
-                            }) { Icon(Icons.Rounded.DeleteOutline, "Delete class", tint = TextMuted) }
+                                Divider(Modifier.height(35.dp).width(2.dp), color = Primary.copy(alpha = .6f))
+                                Column(Modifier.weight(1f)) {
+                                    Text(subjectName(item.subject), color = TextMain, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                    if (item.note.isNotBlank()) Text(item.note, color = TextMuted, style = MaterialTheme.typography.labelSmall)
+                                }
+                                IconButton(onClick = {
+                                    confirmDelete("Remove this timetable class?") {
+                                        onData(data.copy(timetable = data.timetable.filterNot { it.id == item.id }.toMutableList()))
+                                    }
+                                }) { Icon(Icons.Rounded.DeleteOutline, "Delete class", tint = TextMuted) }
+                            }
+                            Text(
+                                attendance?.let {
+                                    val statusLabel = if (it.status == "leave") "Leaved" else it.status.titleCase()
+                                    "Recorded: $statusLabel · tap an option to correct"
+                                }
+                                    ?: "Mark this class",
+                                color = attendance?.let { statusColor(it.status) } ?: TextMuted,
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                listOf("Attend" to "attended", "Missed" to "missed", "Leaved" to "leave")
+                                    .forEach { (label, status) ->
+                                        val selected = attendance?.status == status
+                                        Button(
+                                            onClick = {
+                                                val records = TimetableOperations.recordOccurrence(
+                                                    data.attendance,
+                                                    item,
+                                                    date,
+                                                    status
+                                                )
+                                                onData(data.copy(attendance = records))
+                                            },
+                                            modifier = Modifier.weight(1f),
+                                            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 3.dp, vertical = 7.dp),
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = if (selected) Primary else PanelRaised,
+                                                contentColor = if (selected) Ink else TextMain
+                                            )
+                                        ) {
+                                            Text(
+                                                if (selected) "✓ $label" else label,
+                                                maxLines = 1,
+                                                fontSize = 11.sp
+                                            )
+                                        }
+                                    }
+                            }
                         }
                         if (index != classes.lastIndex) ThinDivider()
                     }
@@ -929,9 +1116,185 @@ private fun TimetableScreen(
     if (showForm) TimetableFormDialog(
         onDismiss = { showForm = false },
         onSave = { entry ->
-            onData(data.copy(timetable = (data.timetable + entry).toMutableList()))
+            onData(data.copy(timetable = TimetableOperations.merge(data.timetable, listOf(entry))))
             showForm = false
         }
+    )
+}
+
+@Composable
+private fun TimetableImportPreviewDialog(
+    initial: List<TimetableDraft>,
+    onDismiss: () -> Unit,
+    onSave: (List<TimetableDraft>) -> Boolean
+) {
+    var rows by remember(initial) { mutableStateOf(initial) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    fun updateRow(index: Int, update: (TimetableDraft) -> TimetableDraft) {
+        rows = rows.mapIndexed { current, row -> if (current == index) update(row) else row }
+        error = null
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Review timetable", color = TextMain) },
+        text = {
+            Column(
+                Modifier.fillMaxWidth().heightIn(max = 500.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    "Check and edit every detected class. Nothing is saved until you confirm. Existing classes are kept; duplicates are skipped.",
+                    color = TextMuted,
+                    style = MaterialTheme.typography.bodySmall
+                )
+                if (rows.isEmpty()) {
+                    EmptyCard(
+                        "No class rows detected",
+                        "Add a class below and fill in its subject, day and time.",
+                        Icons.Rounded.EventNote
+                    )
+                }
+                rows.forEachIndexed { index, row ->
+                    Surface(
+                        color = Panel,
+                        shape = RoundedCornerShape(18.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    "Class ${index + 1}",
+                                    color = TextMain,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(onClick = { rows = rows.filterIndexed { rowIndex, _ -> rowIndex != index } }) {
+                                    Text("Remove", color = Rose)
+                                }
+                            }
+                            if (row.sourceText.isNotBlank()) {
+                                Text("Detected: ${row.sourceText}", color = TextMuted, style = MaterialTheme.typography.bodySmall)
+                            }
+                            val subjectIndex = SemesterSubjects.all.indexOfFirst { it.code == row.subject }.coerceAtLeast(0)
+                            TrackerDropdown(
+                                if ("subject" in row.uncertainFields) "Subject · review" else "Subject",
+                                SemesterSubjects.all.map { it.name },
+                                subjectIndex
+                            ) { selected ->
+                                updateRow(index) {
+                                    it.copy(
+                                        subject = SemesterSubjects.all[selected].code,
+                                        uncertainFields = it.uncertainFields - "subject"
+                                    )
+                                }
+                            }
+                            val dayIndex = SemesterSubjects.days.indexOf(row.day).coerceAtLeast(0)
+                            TrackerDropdown(
+                                if ("day" in row.uncertainFields) "Day · review" else "Day",
+                                SemesterSubjects.days,
+                                dayIndex
+                            ) { selected ->
+                                updateRow(index) {
+                                    it.copy(
+                                        day = SemesterSubjects.days[selected],
+                                        uncertainFields = it.uncertainFields - "day"
+                                    )
+                                }
+                            }
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    row.start,
+                                    { value ->
+                                        updateRow(index) {
+                                            it.copy(
+                                                start = value,
+                                                uncertainFields = if (validTime(value)) it.uncertainFields - "start" else it.uncertainFields
+                                            )
+                                        }
+                                    },
+                                    label = { Text(if ("start" in row.uncertainFields) "Start · review" else "Start (HH:MM)") },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    singleLine = true,
+                                    isError = !validTime(row.start)
+                                )
+                                OutlinedTextField(
+                                    row.end,
+                                    { value ->
+                                        updateRow(index) {
+                                            it.copy(
+                                                end = value,
+                                                uncertainFields = if (validTime(value)) it.uncertainFields - "end" else it.uncertainFields
+                                            )
+                                        }
+                                    },
+                                    label = { Text(if ("end" in row.uncertainFields) "End · review" else "End (HH:MM)") },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    singleLine = true,
+                                    isError = !validTime(row.end)
+                                )
+                            }
+                            if (row.uncertainFields.isNotEmpty()) {
+                                Text(
+                                    "Please verify: ${row.uncertainFields.joinToString()}",
+                                    color = Gold,
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        }
+                    }
+                }
+                OutlinedButton(
+                    onClick = {
+                        rows = rows + TimetableDraft(
+                            subject = SemesterSubjects.all.first().code,
+                            day = SemesterSubjects.days.first(),
+                            start = "",
+                            end = "",
+                            uncertainFields = setOf("subject", "day", "start", "end"),
+                            sourceText = "Manually added"
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Rounded.Add, null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Add class")
+                }
+                error?.let { Text(it, color = Rose, style = MaterialTheme.typography.bodySmall) }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = rows.isNotEmpty(),
+                onClick = {
+                    val invalid = rows.any { row ->
+                        row.subject !in SemesterSubjects.all.map { it.code } ||
+                            row.day !in SemesterSubjects.days ||
+                            !validTime(row.start) ||
+                            !validTime(row.end) ||
+                            row.end <= row.start
+                    }
+                    if (rows.any { it.uncertainFields.isNotEmpty() }) {
+                        error = "Review each highlighted subject, day and time before importing."
+                    } else if (invalid) {
+                        error = "Review all subjects, days and valid class times before importing."
+                    } else if (onSave(rows)) {
+                        onDismiss()
+                    }
+                }
+            ) { Text("Confirm & merge") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+        containerColor = PanelRaised,
+        titleContentColor = TextMain,
+        textContentColor = TextMuted
     )
 }
 

@@ -17,7 +17,8 @@ data class AttendanceRecord(
     val subject: String,
     val date: String,
     val status: String,
-    val note: String
+    val note: String,
+    val occurrenceKey: String? = null
 )
 
 data class SubjectMarks(val minor: Double?, val major: Double?)
@@ -103,6 +104,7 @@ class TrackerStore(context: Context) {
                     put("date", item.date)
                     put("status", item.status.lowercase())
                     put("note", item.note)
+                    item.occurrenceKey?.let { put("occurrenceKey", it) }
                 })
             }
         })
@@ -164,7 +166,8 @@ class TrackerStore(context: Context) {
                 subject = subject,
                 date = row.optString("date"),
                 status = status,
-                note = row.optString("note")
+                note = row.optString("note"),
+                occurrenceKey = row.optString("occurrenceKey").takeIf { it.isNotBlank() }
             )
         }
 
