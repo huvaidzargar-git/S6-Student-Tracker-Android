@@ -2,7 +2,7 @@ name: Android
 
 on:
   push:
-    branches: [main, ci-validation]
+    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
 
