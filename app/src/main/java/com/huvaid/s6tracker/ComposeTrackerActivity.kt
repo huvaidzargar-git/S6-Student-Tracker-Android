@@ -57,8 +57,8 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.Divider
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExposedDropdownMenu
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilledTonalButton
@@ -663,7 +663,7 @@ private fun AttendanceRecordCard(
 @Composable
 private fun MarksScreen(data: TrackerData, onData: (TrackerData) -> Unit) {
     val inputs = remember(data.marks) {
-        SemesterSubjects.associate { subject ->
+        SemesterSubjects.all.associate { subject ->
             val marks = data.marks[subject.code]
             subject.code to mutableStateOf(
                 (marks?.minor?.displayScore().orEmpty()) to (marks?.major?.displayScore().orEmpty())
@@ -810,7 +810,7 @@ private fun SubjectsScreen(data: TrackerData) {
                 SmallMetric("Overall marks avg.", average?.let { "${it.displayScore()}%" } ?: "—", Modifier.weight(1f))
             }
         }
-        items(SemesterSubjects, key = { it.code }) { subject ->
+        items(SemesterSubjects.all, key = { it.code }) { subject ->
             val rows = data.attendance.filter { it.subject == subject.code }
             val attended = rows.count { it.status == "attended" }
             val marks = data.marks[subject.code]
