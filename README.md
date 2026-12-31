@@ -18,8 +18,10 @@ on the device unless you explicitly export a backup.
 - JSON backup export, import and local data reset
 
 The app uses the existing package ID `com.huvaid.s6tracker`. It is a fully
-native Android interface; it does not load an HTML page or require network
-access.
+native Jetpack Compose and Material 3 interface; it does not load an HTML page
+or require network access. The Compose migration continues to use the existing
+`TrackerData` models and on-device `TrackerStore`, so existing local tracker
+data remains in the same store.
 
 ## Build a debug APK
 
