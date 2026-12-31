@@ -8,14 +8,37 @@ val releaseStorePath = providers.environmentVariable("ANDROID_KEYSTORE_PATH").or
 val releaseStorePassword = providers.environmentVariable("ANDROID_KEYSTORE_PASSWORD").orNull
 val releaseKeyAlias = providers.environmentVariable("ANDROID_KEY_ALIAS").orNull
 val releaseKeyPassword = providers.environmentVariable("ANDROID_KEY_PASSWORD").orNull
-val appVersionCode = providers.environmentVariable("ANDROID_VERSION_CODE").orNull?.toIntOrNull() ?: 2
+val versionCodeInput = providers.environmentVariable("ANDROID_VERSION_CODE").orNull
+val appVersionCode = if (versionCodeInput == null) {
+    2
+} else {
+    versionCodeInput.toIntOrNull()?.takeIf { it > 0 }
+        ?: error("ANDROID_VERSION_CODE must be a positive integer.")
+}
 val appVersionName = providers.environmentVariable("ANDROID_VERSION_NAME").orNull ?: "2.0"
-val hasReleaseSigning = listOf(
-    releaseStorePath,
-    releaseStorePassword,
-    releaseKeyAlias,
-    releaseKeyPassword
-).all { !it.isNullOrBlank() }
+val hasReleaseSigning = !releaseStorePath.isNullOrBlank() &&
+    !releaseStorePassword.isNullOrBlank() &&
+    !releaseKeyAlias.isNullOrBlank() &&
+    !releaseKeyPassword.isNullOrBlank()
+
+val validateReleaseSigning = tasks.register("validateReleaseSigning") {
+    group = "verification"
+    description = "Checks that release signing configuration is complete."
+
+    doLast {
+        check(hasReleaseSigning) {
+            "Release signing is required. Set ANDROID_KEYSTORE_PATH, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD."
+        }
+        val keystore = file(requireNotNull(releaseStorePath))
+        check(keystore.isFile && keystore.canRead()) {
+            "ANDROID_KEYSTORE_PATH must point to a readable keystore file."
+        }
+    }
+}
+
+tasks.matching { it.name == "packageRelease" }.configureEach {
+    dependsOn(validateReleaseSigning)
+}
 
 android {
     namespace = "com.huvaid.s6tracker"
