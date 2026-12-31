@@ -7,6 +7,25 @@ Offline, native Kotlin Android app for tracking Semester 6 attendance, marks,
 timetable, assignments, practicals and attendance reports. Student data stays
 on the device unless you explicitly export a backup.
 
+## 📥 Download & Install
+
+**Latest Release: v2.0**
+
+[Download S6 Student Tracker for Android](https://github.com/huvaidzargar-git/S6-Student-Tracker-Android/releases/latest)
+
+Download **`app-release.apk`** from the release's Assets section, then:
+
+1. Open the downloaded APK on your Android phone.
+2. If prompted, allow your browser or file manager to install unknown apps. On
+   most Android versions, tap **Settings** in the prompt and enable **Allow
+   from this source** for that app.
+3. Return to the installer and tap **Install**.
+4. Open **S6 Student Tracker** after installation.
+
+For security, you can turn off **Allow from this source** again after
+installing. Future updates will be published on the same
+[Releases page](https://github.com/huvaidzargar-git/S6-Student-Tracker-Android/releases/latest).
+
 ## Features
 
 - Attendance by subject, date and status (attended, leave, missed or bunked)
