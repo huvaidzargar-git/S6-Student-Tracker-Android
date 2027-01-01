@@ -9,7 +9,9 @@ data class Subject(
     val code: String,
     val name: String,
     val kind: String,
-    val internalOnly: Boolean = false
+    val internalOnly: Boolean = false,
+    val courseCode: String? = code,
+    val archived: Boolean = false
 )
 
 data class AttendanceRecord(
@@ -17,7 +19,8 @@ data class AttendanceRecord(
     val subject: String,
     val date: String,
     val status: String,
-    val note: String
+    val note: String,
+    val occurrenceKey: String? = null
 )
 
 data class SubjectMarks(val minor: Double?, val major: Double?)
@@ -28,7 +31,8 @@ data class TimetableEntry(
     val day: String,
     val start: String,
     val end: String,
-    val note: String
+    val note: String,
+    val room: String = ""
 )
 
 data class Assessment(
@@ -42,6 +46,7 @@ data class Assessment(
 )
 
 data class TrackerData(
+    val subjects: MutableList<Subject> = mutableListOf(),
     val attendance: MutableList<AttendanceRecord> = mutableListOf(),
     val marks: MutableMap<String, SubjectMarks> = mutableMapOf(),
     val timetable: MutableList<TimetableEntry> = mutableListOf(),
@@ -49,7 +54,7 @@ data class TrackerData(
 )
 
 object SemesterSubjects {
-    val all = listOf(
+    val legacy = listOf(
         Subject("CSE60120", "Theory of Computation", "Theory"),
         Subject("CSE60220", "Artificial Intelligence", "Theory"),
         Subject("CSE60320", "Computer Networks", "Theory"),
@@ -60,17 +65,57 @@ object SemesterSubjects {
         Subject("CSE60420L", "Computer Graphics Lab", "Lab"),
         Subject("CSE60620", "Seminar", "Seminar", internalOnly = true)
     )
+    val all: List<Subject> get() = legacy
     val days = listOf("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
     val statuses = listOf("Attended", "Leave", "Missed", "Bunked")
+}
+
+fun List<Subject>.activeSubjects(): List<Subject> = filterNot { it.archived }
+
+fun normalizeSubjectName(name: String): String =
+    name.lowercase().replace(Regex("[^a-z0-9]"), "")
+
+fun upsertDynamicSubject(
+    subjects: List<Subject>,
+    name: String,
+    courseCode: String?
+): Pair<List<Subject>, String> {
+    val cleanName = name.trim()
+    val cleanCode = courseCode?.trim()?.takeIf { it.isNotEmpty() }
+    val existing = subjects.firstOrNull { subject ->
+        normalizeSubjectName(subject.name) == normalizeSubjectName(cleanName) ||
+            (cleanCode != null &&
+                (subject.courseCode.equals(cleanCode, ignoreCase = true) ||
+                    subject.code.equals(cleanCode, ignoreCase = true)))
+    }
+    if (existing != null) {
+        val updated = subjects.map {
+            if (it.code == existing.code) it.copy(
+                name = cleanName,
+                courseCode = cleanCode ?: it.courseCode,
+                archived = false
+            ) else it
+        }
+        return updated to existing.code
+    }
+
+    val code = cleanCode
+        ?.takeIf { candidate -> subjects.none { it.code.equals(candidate, ignoreCase = true) } }
+        ?: "subject-${java.util.UUID.randomUUID()}"
+    return subjects + Subject(code, cleanName, "Subject", courseCode = cleanCode) to code
 }
 
 class TrackerStore(context: Context) {
     private val preferences = context.getSharedPreferences("student-tracker", Context.MODE_PRIVATE)
 
     fun load(): TrackerData {
-        val saved = preferences.getString(DATA_KEY, null) ?: return TrackerData()
+        val saved = preferences.getString(DATA_KEY, null)
+            ?: return TrackerData(subjects = SemesterSubjects.legacy.toMutableList())
         return try {
-            decode(JSONObject(saved), requireCoreFields = false)
+            val json = JSONObject(saved)
+            val data = decode(json, requireCoreFields = false)
+            if (!json.has("subjects")) save(data)
+            data
         } catch (error: JSONException) {
             throw IllegalStateException("Saved tracker data is damaged. Exported backups may still be restored.", error)
         }
@@ -94,7 +139,19 @@ class TrackerStore(context: Context) {
     }
 
     private fun encode(data: TrackerData): JSONObject = JSONObject().apply {
-        put("version", 1)
+        put("version", 2)
+        put("subjects", JSONArray().apply {
+            data.subjects.forEach { subject ->
+                put(JSONObject().apply {
+                    put("id", subject.code)
+                    put("name", subject.name)
+                    put("kind", subject.kind)
+                    put("internalOnly", subject.internalOnly)
+                    subject.courseCode?.let { put("courseCode", it) }
+                    put("archived", subject.archived)
+                })
+            }
+        })
         put("attendance", JSONArray().apply {
             data.attendance.forEach { item ->
                 put(JSONObject().apply {
@@ -103,6 +160,7 @@ class TrackerStore(context: Context) {
                     put("date", item.date)
                     put("status", item.status.lowercase())
                     put("note", item.note)
+                    item.occurrenceKey?.let { put("occurrenceKey", it) }
                 })
             }
         })
@@ -123,6 +181,7 @@ class TrackerStore(context: Context) {
                     put("start", item.start)
                     put("end", item.end)
                     put("note", item.note)
+                    put("room", item.room)
                 })
             }
         })
@@ -148,6 +207,29 @@ class TrackerStore(context: Context) {
             }
         }
         val data = TrackerData()
+        val subjectRows = json.optJSONArray("subjects")
+        if (subjectRows == null) {
+            data.subjects += SemesterSubjects.legacy
+        } else {
+            for (index in 0 until subjectRows.length()) {
+                val row = subjectRows.getJSONObject(index)
+                val id = row.optString("id", row.optString("code")).trim()
+                val name = row.optString("name", id).trim()
+                require(id.isNotEmpty() && name.isNotEmpty()) {
+                    "The backup contains a subject without an ID or name."
+                }
+                data.subjects += Subject(
+                    code = id,
+                    name = name,
+                    kind = row.optString("kind", "Subject"),
+                    internalOnly = row.optBoolean("internalOnly", false),
+                    courseCode = row.optString("courseCode").takeIf { it.isNotBlank() }
+                        ?: row.optString("code").takeIf { it.isNotBlank() }
+                        ?: id,
+                    archived = row.optBoolean("archived", false)
+                )
+            }
+        }
         val attendance = json.optJSONArray("attendance") ?: JSONArray()
         for (index in 0 until attendance.length()) {
             val row = attendance.getJSONObject(index)
@@ -156,22 +238,25 @@ class TrackerStore(context: Context) {
                 "The backup contains an unsupported attendance status."
             }
             val subject = row.optString("subject")
-            require(subject in SemesterSubjects.all.map { it.code }) {
-                "The backup contains an unknown subject."
-            }
+            require(subject.isNotBlank()) { "The backup contains an attendance record without a subject." }
+            ensureHistoricalSubject(data.subjects, subject)
             data.attendance += AttendanceRecord(
                 id = row.optLong("id", System.nanoTime() + index),
                 subject = subject,
                 date = row.optString("date"),
                 status = status,
-                note = row.optString("note")
+                note = row.optString("note"),
+                occurrenceKey = row.optString("occurrenceKey").takeIf { it.isNotBlank() }
             )
         }
 
         val marks = json.optJSONObject("marks") ?: JSONObject()
-        SemesterSubjects.all.forEach { subject ->
-            val row = marks.optJSONObject(subject.code) ?: return@forEach
-            data.marks[subject.code] = SubjectMarks(
+        val markKeys = marks.keys()
+        while (markKeys.hasNext()) {
+            val code = markKeys.next()
+            val row = marks.optJSONObject(code) ?: continue
+            ensureHistoricalSubject(data.subjects, code)
+            data.marks[code] = SubjectMarks(
                 minor = readScore(row.opt("minor")),
                 major = readScore(row.opt("major"))
             )
@@ -182,16 +267,18 @@ class TrackerStore(context: Context) {
             val row = timetable.getJSONObject(index)
             val subject = row.optString("subject")
             val day = row.optString("day")
-            require(subject in SemesterSubjects.all.map { it.code } && day in SemesterSubjects.days) {
+            require(subject.isNotBlank() && day in SemesterSubjects.days) {
                 "The backup contains an invalid timetable entry."
             }
+            ensureHistoricalSubject(data.subjects, subject)
             data.timetable += TimetableEntry(
                 id = row.optLong("id", System.nanoTime() + index),
                 subject = subject,
                 day = day,
                 start = row.optString("start", row.optString("time")),
                 end = row.optString("end"),
-                note = row.optString("note", row.optString("room"))
+                note = row.optString("note"),
+                room = row.optString("room", row.optString("note", ""))
             )
         }
 
@@ -202,11 +289,12 @@ class TrackerStore(context: Context) {
             val maximum = row.optDouble("maximum", Double.NaN)
             val obtained = row.optDouble("obtained", Double.NaN)
             require(
-                subject in SemesterSubjects.all.map { it.code } &&
+                subject.isNotBlank() &&
                     maximum > 0 && obtained >= 0 && obtained <= maximum
             ) {
                 "The backup contains an invalid assignment or practical score."
             }
+            ensureHistoricalSubject(data.subjects, subject)
             data.assessments += Assessment(
                 id = row.optLong("id", System.nanoTime() + index),
                 subject = subject,
@@ -218,6 +306,19 @@ class TrackerStore(context: Context) {
             )
         }
         return data
+    }
+
+    private fun ensureHistoricalSubject(subjects: MutableList<Subject>, id: String) {
+        if (subjects.none { it.code == id }) {
+            val legacy = SemesterSubjects.legacy.firstOrNull { it.code == id }
+            subjects += legacy ?: Subject(
+                code = id,
+                name = id,
+                kind = "Archived",
+                courseCode = id,
+                archived = true
+            )
+        }
     }
 
     private fun readScore(value: Any?): Double? {

@@ -1,6 +1,7 @@
 package com.huvaid.s6tracker
 
 import android.os.Bundle
+import android.graphics.BitmapFactory
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -43,9 +44,11 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Class
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.EventNote
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.School
 import androidx.compose.material.icons.rounded.TrendingUp
 import androidx.compose.material3.AlertDialog
@@ -105,6 +108,8 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.launch
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
 
 private val Ink = Color(0xFF0A0F1C)
 private val Panel = Color(0xFF121B2B)
@@ -171,6 +176,9 @@ private fun TrackerApp(store: TrackerStore) {
     var page by rememberSaveable { mutableStateOf(TrackerPage.HOME) }
     var pendingConfirmation by remember { mutableStateOf<(() -> Unit)?>(null) }
     var confirmationText by remember { mutableStateOf("") }
+    var timetableCandidates by remember { mutableStateOf<List<TimetableDraft>>(emptyList()) }
+    var showTimetablePreview by remember { mutableStateOf(false) }
+    var recognizingTimetable by remember { mutableStateOf(false) }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
@@ -202,11 +210,87 @@ private fun TrackerApp(store: TrackerStore) {
             } catch (error: IllegalArgumentException) {
                 scope.launch { snackbar.showSnackbar("Backup restore failed: ${error.message ?: "invalid backup"}") }
             }
+
+            val timetablePhotoLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.PickVisualMedia()
+            ) { uri ->
+                if (uri != null) {
+                    recognizingTimetable = true
+                    try {
+                        val bitmap = context.contentResolver.openInputStream(uri)?.use(BitmapFactory::decodeStream)
+                        if (bitmap == null) {
+                            recognizingTimetable = false
+                            scope.launch { snackbar.showSnackbar("Could not open the selected image.") }
+                        } else {
+                            val image = InputImage.fromBitmap(bitmap, 0)
+                            val recognizer = TextRecognition.getClient()
+                            recognizer.process(image)
+                                .addOnSuccessListener { result ->
+                                    val lines = result.textBlocks.flatMap { block ->
+                                        block.lines.mapNotNull { line ->
+                                            val box = line.boundingBox ?: return@mapNotNull null
+                                            OcrTextLine(
+                                                text = line.text,
+                                                left = box.left,
+                                                top = box.top,
+                                                right = box.right,
+                                                bottom = box.bottom
+                                            )
+                                        }
+                                    }
+                                    timetableCandidates = TimetableOcrParser.parse(lines)
+                                    recognizingTimetable = false
+                                    showTimetablePreview = true
+                                    recognizer.close()
+                                }
+                                .addOnFailureListener { error ->
+                                    recognizingTimetable = false
+                                    scope.launch { snackbar.showSnackbar("OCR failed: ${error.message ?: "text recognition error"}") }
+                                    recognizer.close()
+                                }
+                        }
+                    } catch (error: Exception) {
+                        recognizingTimetable = false
+                        scope.launch { snackbar.showSnackbar("Could not open timetable photo: ${error.message ?: "image error"}") }
+                    }
+                }
+            }
         }
     }
 
     fun announce(message: String) {
         scope.launch { snackbar.showSnackbar(message) }
+    }
+
+    fun saveImportedTimetable(drafts: List<TimetableDraft>): Boolean {
+        val latest = data ?: return false
+        var subjects = latest.subjects
+        val additions = drafts.mapIndexed { index, draft ->
+            val (updatedSubjects, subjectCode) =
+                upsertDynamicSubject(subjects, draft.subject, draft.subjectCode)
+            subjects = updatedSubjects
+            TimetableEntry(
+                id = System.currentTimeMillis() + index,
+                subject = subjectCode,
+                day = draft.day,
+                start = draft.start,
+                end = draft.end,
+                note = draft.room,
+                room = draft.room
+            )
+        }
+        val merged = TimetableOperations.merge(latest.timetable, additions)
+        val updated = latest.copy(subjects = subjects, timetable = merged)
+        return try {
+            store.save(updated)
+            data = updated
+            showTimetablePreview = false
+            announce("${merged.size - latest.timetable.size} timetable classes merged; existing entries kept.")
+            true
+        } catch (error: Exception) {
+            announce(error.message ?: "Could not save the timetable.")
+            false
+        }
     }
 
     fun reload() {
@@ -285,10 +369,17 @@ private fun TrackerApp(store: TrackerStore) {
                         },
                         onExport = { exportLauncher.launch("s6-student-tracker-backup.json") },
                         onImport = { importLauncher.launch(arrayOf("application/json", "text/*")) },
+                        onPickTimetablePhoto = {
+                            timetablePhotoLauncher.launch(
+                                androidx.activity.result.PickVisualMediaRequest(
+                                    ActivityResultContracts.PickVisualMedia.ImageOnly
+                                )
+                            )
+                        },
                         onReset = {
                             confirmationText = "Erase all attendance, marks, timetable and task data? This cannot be undone."
                             pendingConfirmation = {
-                                val empty = TrackerData()
+                                val empty = TrackerData(subjects = SemesterSubjects.legacy.toMutableList())
                                 try {
                                     store.save(empty)
                                     data = empty
@@ -306,6 +397,32 @@ private fun TrackerApp(store: TrackerStore) {
                 }
             }
         }
+    }
+
+    if (recognizingTimetable) {
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("Reading timetable") },
+            text = {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    CircularProgressIndicator(modifier = Modifier.size(24.dp))
+                    Text("Recognising subjects, days and times on this device…")
+                }
+            },
+            confirmButton = {},
+            containerColor = PanelRaised,
+            titleContentColor = TextMain,
+            textContentColor = TextMuted
+        )
+    }
+
+    if (showTimetablePreview) {
+        TimetableImportPreviewDialog(
+            initial = timetableCandidates,
+            subjects = current?.subjects.orEmpty(),
+            onDismiss = { showTimetablePreview = false },
+            onSave = ::saveImportedTimetable
+        )
     }
 
     pendingConfirmation?.let { action ->
@@ -386,6 +503,7 @@ private fun TrackerScreen(
     onData: (TrackerData) -> Unit,
     onExport: () -> Unit,
     onImport: () -> Unit,
+    onPickTimetablePhoto: () -> Unit,
     onReset: () -> Unit,
     onConfirmDelete: (String, () -> Unit) -> Unit
 ) {
@@ -395,7 +513,7 @@ private fun TrackerScreen(
         TrackerPage.MARKS -> MarksScreen(data, onData)
         TrackerPage.SUBJECTS -> SubjectsScreen(data)
         TrackerPage.MORE -> MoreScreen(onPage)
-        TrackerPage.TIMETABLE -> TimetableScreen(data, onData, onConfirmDelete)
+        TrackerPage.TIMETABLE -> TimetableScreen(data, onData, onConfirmDelete, onPickTimetablePhoto)
         TrackerPage.REPORTS -> ReportsScreen(data)
         TrackerPage.TASKS -> TasksScreen(data, onData, onConfirmDelete)
         TrackerPage.BACKUP -> BackupScreen(onExport, onImport, onReset)
@@ -404,13 +522,14 @@ private fun TrackerScreen(
 
 @Composable
 private fun HomeScreen(data: TrackerData, onPage: (TrackerPage) -> Unit) {
+    val subjects = data.subjects.activeSubjects().ifEmpty { SemesterSubjects.legacy }
     val attendanceTotal = data.attendance.size
     val present = data.attendance.count { it.status == "attended" }
     val attendancePercent = percent(present, attendanceTotal)
-    val enteredMarks = SemesterSubjects.all.count {
+    val enteredMarks = subjects.count {
         data.marks[it.code]?.let { marks -> marks.minor != null || marks.major != null } == true
     }
-    val marksAverage = SemesterSubjects.all.mapNotNull { subject ->
+    val marksAverage = subjects.mapNotNull { subject ->
         val marks = data.marks[subject.code] ?: return@mapNotNull null
         if (marks.minor == null && marks.major == null) null
         else {
@@ -479,7 +598,7 @@ private fun HomeScreen(data: TrackerData, onPage: (TrackerPage) -> Unit) {
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     StatCard("Classes", attendanceTotal.toString(), Icons.Rounded.Class, Modifier.weight(1f), if (compact) 14.sp else 16.sp)
                     StatCard("Bunked", data.attendance.count { it.status == "bunked" }.toString(), Icons.Rounded.EventNote, Modifier.weight(1f), if (compact) 14.sp else 16.sp)
-                    StatCard("Marks", "$enteredMarks/9", Icons.Rounded.AutoGraph, Modifier.weight(1f), if (compact) 14.sp else 16.sp)
+                    StatCard("Marks", "$enteredMarks/${subjects.size}", Icons.Rounded.AutoGraph, Modifier.weight(1f), if (compact) 14.sp else 16.sp)
                 }
             }
         }
@@ -500,13 +619,13 @@ private fun HomeScreen(data: TrackerData, onPage: (TrackerPage) -> Unit) {
         }
         item {
             SectionHeading("Subject progress", "Attendance at a glance")
-            SemesterSubjects.all.take(4).forEach { subject ->
+            subjects.take(4).forEach { subject ->
                 val classes = data.attendance.filter { it.subject == subject.code }
                 val attended = classes.count { it.status == "attended" }
                 SubjectProgressRow(subject.name, attended, classes.size)
             }
-            if (SemesterSubjects.all.size > 4) {
-                TextButton(onClick = { onPage(TrackerPage.SUBJECTS) }) { Text("View all 9 subjects") }
+            if (subjects.size > 4) {
+                TextButton(onClick = { onPage(TrackerPage.SUBJECTS) }) { Text("View all ${subjects.size} subjects") }
             }
         }
         item {
@@ -523,9 +642,9 @@ private fun HomeScreen(data: TrackerData, onPage: (TrackerPage) -> Unit) {
                                 Text("CURRENT AVERAGE", color = TextMuted, style = MaterialTheme.typography.labelSmall, letterSpacing = .8.sp)
                                 Text("${marksAverage?.displayScore()}%", color = TextMain, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                             }
-                            Text("$enteredMarks of 9 subjects", color = TextMuted, style = MaterialTheme.typography.labelSmall)
+                            Text("$enteredMarks of ${subjects.size} subjects", color = TextMuted, style = MaterialTheme.typography.labelSmall)
                         }
-                        SemesterSubjects.all.filter { subject ->
+                        subjects.filter { subject ->
                             data.marks[subject.code]?.let { it.minor != null || it.major != null } == true
                         }.take(3).forEach { subject ->
                             val marks = data.marks.getValue(subject.code)
@@ -587,6 +706,7 @@ private fun AttendanceScreen(
     confirmDelete: (String, () -> Unit) -> Unit
 ) {
     var showForm by remember { mutableStateOf(false) }
+    val subjects = data.subjects.activeSubjects().ifEmpty { SemesterSubjects.legacy }
     ResponsiveList {
         item {
             PageIntro(
@@ -596,7 +716,7 @@ private fun AttendanceScreen(
             )
         }
         item {
-            Button(onClick = { showForm = true }, modifier = Modifier.fillMaxWidth()) {
+            Button(onClick = { showForm = true }, enabled = subjects.isNotEmpty(), modifier = Modifier.fillMaxWidth()) {
                 Icon(Icons.Rounded.CheckCircle, null)
                 Spacer(Modifier.width(8.dp))
                 Text("Record a class")
@@ -605,11 +725,12 @@ private fun AttendanceScreen(
         item {
             SectionHeading("By subject", "Leave, missed and bunked classes count as absences")
             CardBlock {
-                SemesterSubjects.all.forEachIndexed { index, subject ->
+                subjects.forEachIndexed { index, subject ->
                     val records = data.attendance.filter { it.subject == subject.code }
                     SubjectProgressRow(subject.name, records.count { it.status == "attended" }, records.size)
-                    if (index != SemesterSubjects.all.lastIndex) ThinDivider()
+                    if (index != subjects.lastIndex) ThinDivider()
                 }
+                if (subjects.isEmpty()) Text("Add subjects in Timetable first.", color = TextMuted)
             }
         }
         item {
@@ -621,13 +742,14 @@ private fun AttendanceScreen(
             }
         }
         items(data.attendance.sortedWith(compareByDescending<AttendanceRecord> { it.date }.thenByDescending { it.id }), key = { it.id }) { record ->
-            AttendanceRecordCard(record, confirmDelete) {
+            AttendanceRecordCard(record, data.subjects, confirmDelete) {
                 onData(data.copy(attendance = data.attendance.filterNot { it.id == record.id }.toMutableList()))
             }
         }
     }
     if (showForm) {
         AttendanceFormDialog(
+            subjects = subjects,
             onDismiss = { showForm = false },
             onSave = { record ->
                 onData(data.copy(attendance = (data.attendance + record).toMutableList()))
@@ -640,6 +762,7 @@ private fun AttendanceScreen(
 @Composable
 private fun AttendanceRecordCard(
     record: AttendanceRecord,
+    subjects: List<Subject>,
     confirmDelete: (String, () -> Unit) -> Unit,
     delete: () -> Unit
 ) {
@@ -649,7 +772,7 @@ private fun AttendanceRecordCard(
                 Icon(Icons.Rounded.EventNote, null, tint = statusColor(record.status), modifier = Modifier.padding(11.dp).size(20.dp))
             }
             Column(Modifier.weight(1f)) {
-                Text(subjectName(record.subject), color = TextMain, fontWeight = FontWeight.SemiBold)
+                Text(subjectName(record.subject, subjects), color = TextMain, fontWeight = FontWeight.SemiBold)
                 Text("${record.date} · ${record.status.titleCase()}", color = TextMuted, style = MaterialTheme.typography.bodySmall)
                 if (record.note.isNotBlank()) Text(record.note, color = TextMuted, style = MaterialTheme.typography.bodySmall)
             }
@@ -662,8 +785,9 @@ private fun AttendanceRecordCard(
 
 @Composable
 private fun MarksScreen(data: TrackerData, onData: (TrackerData) -> Unit) {
+    val subjects = data.subjects.activeSubjects().ifEmpty { SemesterSubjects.legacy }
     val inputs = remember(data.marks) {
-        SemesterSubjects.all.associate { subject ->
+        subjects.associate { subject ->
             val marks = data.marks[subject.code]
             subject.code to mutableStateOf(
                 (marks?.minor?.displayScore().orEmpty()) to (marks?.major?.displayScore().orEmpty())
@@ -671,11 +795,11 @@ private fun MarksScreen(data: TrackerData, onData: (TrackerData) -> Unit) {
         }
     }
     var feedback by remember { mutableStateOf<String?>(null) }
-    val entered = SemesterSubjects.all.count {
+    val entered = subjects.count {
         val pair = inputs[it.code]!!.value
         pair.first.isNotBlank() || pair.second.isNotBlank()
     }
-    val totals = SemesterSubjects.all.mapNotNull { subject ->
+    val totals = subjects.mapNotNull { subject ->
         val mark = data.marks[subject.code] ?: return@mapNotNull null
         if (mark.minor == null && mark.major == null) null
         else {
@@ -690,12 +814,12 @@ private fun MarksScreen(data: TrackerData, onData: (TrackerData) -> Unit) {
         }
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                SmallMetric("Subjects entered", "$entered / 9", Modifier.weight(1f))
+                SmallMetric("Subjects entered", "$entered / ${subjects.size}", Modifier.weight(1f))
                 SmallMetric("Current average", average?.let { "${it.displayScore()}%" } ?: "—", Modifier.weight(1f))
             }
         }
         item { SectionHeading("Subject marks", "Each score is out of 50") }
-        items(SemesterSubjects.all, key = { it.code }) { subject ->
+        items(subjects, key = { it.code }) { subject ->
             val (minor, major) = inputs.getValue(subject.code).value
             CardBlock {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -743,9 +867,11 @@ private fun MarksScreen(data: TrackerData, onData: (TrackerData) -> Unit) {
         item {
             Button(
                 onClick = {
-                    val newMarks = mutableMapOf<String, SubjectMarks>()
                     var invalid = false
-                    SemesterSubjects.all.forEach { subject ->
+                    val newMarks = data.marks.filterKeys { code ->
+                        subjects.none { it.code == code }
+                    }.toMutableMap()
+                    subjects.forEach { subject ->
                         val values = inputs.getValue(subject.code).value
                         val minor = values.first.toScore()
                         val major = if (subject.internalOnly) null else values.second.toScore()
@@ -754,6 +880,7 @@ private fun MarksScreen(data: TrackerData, onData: (TrackerData) -> Unit) {
                             (subject.internalOnly && values.second.isNotBlank())
                         ) invalid = true
                         if (minor != null || major != null) newMarks[subject.code] = SubjectMarks(minor, major)
+                        else newMarks.remove(subject.code)
                     }
                     if (invalid) {
                         feedback = "Marks must be valid numbers from 0 to 50."
@@ -770,7 +897,7 @@ private fun MarksScreen(data: TrackerData, onData: (TrackerData) -> Unit) {
             SectionHeading("Marks prediction", "A planning estimate, not an official result")
             CardBlock {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SemesterSubjects.all.filterNot { it.internalOnly }.forEach { subject ->
+                    subjects.filterNot { it.internalOnly }.forEach { subject ->
                         val saved = data.marks[subject.code]
                         val expected = inputs.getValue(subject.code).value.second.toScore()
                         val internal = saved?.minor
@@ -792,7 +919,8 @@ private fun MarksScreen(data: TrackerData, onData: (TrackerData) -> Unit) {
 
 @Composable
 private fun SubjectsScreen(data: TrackerData) {
-    val average = SemesterSubjects.all.mapNotNull { subject ->
+    val subjects = data.subjects.activeSubjects().ifEmpty { SemesterSubjects.legacy }
+    val average = subjects.mapNotNull { subject ->
         val marks = data.marks[subject.code] ?: return@mapNotNull null
         if (marks.minor == null && marks.major == null) null
         else {
@@ -802,15 +930,15 @@ private fun SubjectsScreen(data: TrackerData) {
     }.takeIf { it.isNotEmpty() }?.average()
     ResponsiveList {
         item {
-            PageIntro("YOUR SEMESTER", "Subjects", "All nine subjects, with attendance and marks together.")
+            PageIntro("YOUR SEMESTER", "Subjects", "Your subjects, with attendance and marks together.")
         }
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                SmallMetric("Subjects", "09", Modifier.weight(1f))
+                SmallMetric("Subjects", subjects.size.toString(), Modifier.weight(1f))
                 SmallMetric("Overall marks avg.", average?.let { "${it.displayScore()}%" } ?: "—", Modifier.weight(1f))
             }
         }
-        items(SemesterSubjects.all, key = { it.code }) { subject ->
+        items(subjects, key = { it.code }) { subject ->
             val rows = data.attendance.filter { it.subject == subject.code }
             val attended = rows.count { it.status == "attended" }
             val marks = data.marks[subject.code]
@@ -887,12 +1015,79 @@ private fun MoreScreen(onPage: (TrackerPage) -> Unit) {
 private fun TimetableScreen(
     data: TrackerData,
     onData: (TrackerData) -> Unit,
-    confirmDelete: (String, () -> Unit) -> Unit
+    confirmDelete: (String, () -> Unit) -> Unit,
+    pickPhoto: () -> Unit
 ) {
     var showForm by remember { mutableStateOf(false) }
+    var showSubjectForm by remember { mutableStateOf(false) }
+    var editingSubject by remember { mutableStateOf<Subject?>(null) }
+    var weekStart by rememberSaveable { mutableStateOf(TimetableOperations.mondayOfWeek(today())) }
+    val weekDates = remember(weekStart) { TimetableOperations.datesForWeek(weekStart) }
+    val subjects = data.subjects.activeSubjects().ifEmpty { SemesterSubjects.legacy }
     ResponsiveList {
         item { PageIntro("WEEKLY PLAN", "Timetable", "Your Monday–Saturday classes, in one calm view.") }
-        item { Button(onClick = { showForm = true }, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Rounded.CalendarMonth, null); Spacer(Modifier.width(8.dp)); Text("Add timetable class") } }
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                FilledTonalButton(onClick = pickPhoto, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Rounded.PhotoLibrary, null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Import timetable photo")
+                }
+                Button(onClick = { showForm = true }, enabled = subjects.isNotEmpty(), modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Rounded.CalendarMonth, null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Add timetable class")
+                }
+                OutlinedButton(onClick = { editingSubject = null; showSubjectForm = true }, modifier = Modifier.fillMaxWidth()) {
+                    Text("Add or manage subjects")
+                }
+            }
+        }
+        item {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { weekStart = TimetableOperations.shiftDate(weekStart, -7) }) { Text("‹ Previous") }
+                Text("$weekStart – ${weekDates["Saturday"]}", color = TextMain, style = MaterialTheme.typography.labelMedium)
+                TextButton(onClick = { weekStart = TimetableOperations.shiftDate(weekStart, 7) }) { Text("Next ›") }
+            }
+        }
+        item {
+            SectionHeading("Subjects", "${subjects.size} active")
+            if (subjects.isEmpty()) EmptyCard("No subjects yet", "Add a subject or import a timetable.", Icons.Rounded.MenuBook)
+            else CardBlock {
+                subjects.forEachIndexed { index, subject ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(subject.name, color = TextMain, fontWeight = FontWeight.Medium)
+                            subject.courseCode?.let { Text(it, color = TextMuted, style = MaterialTheme.typography.labelSmall) }
+                        }
+                        IconButton(onClick = { editingSubject = subject; showSubjectForm = true }) {
+                            Icon(Icons.Rounded.Edit, "Edit subject", tint = Primary)
+                        }
+                        IconButton(onClick = {
+                            confirmDelete("Archive ${subject.name}? Attendance, marks and coursework history will be kept; timetable entries will be removed.") {
+                                onData(data.copy(
+                                    subjects = data.subjects.map {
+                                        if (it.code == subject.code) it.copy(archived = true) else it
+                                    }.toMutableList(),
+                                    timetable = data.timetable.filterNot { it.subject == subject.code }.toMutableList()
+                                ))
+                            }
+                        }) { Icon(Icons.Rounded.DeleteOutline, "Archive subject", tint = TextMuted) }
+                    }
+                    if (index != subjects.lastIndex) ThinDivider()
+                }
+            }
+            data.subjects.filter { it.archived }.forEach { archived ->
+                OutlinedButton(
+                    onClick = {
+                        onData(data.copy(subjects = data.subjects.map {
+                            if (it.code == archived.code) it.copy(archived = false) else it
+                        }.toMutableList()))
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Restore ${archived.name}") }
+            }
+        }
         items(SemesterSubjects.days) { day ->
             val classes = data.timetable.filter { it.day == day }.sortedBy { it.start }
             CardBlock {
@@ -911,7 +1106,7 @@ private fun TimetableScreen(
                             }
                             Divider(Modifier.height(35.dp).width(2.dp), color = Primary.copy(alpha = .6f))
                             Column(Modifier.weight(1f)) {
-                                Text(subjectName(item.subject), color = TextMain, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                Text(subjectName(item.subject, data.subjects), color = TextMain, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                                 if (item.note.isNotBlank()) Text(item.note, color = TextMuted, style = MaterialTheme.typography.labelSmall)
                             }
                             IconButton(onClick = {
@@ -920,6 +1115,37 @@ private fun TimetableScreen(
                                 }
                             }) { Icon(Icons.Rounded.DeleteOutline, "Delete class", tint = TextMuted) }
                         }
+                        val date = weekDates[day] ?: weekStart
+                        val occurrenceKey = TimetableOperations.occurrenceKey(item, date)
+                        val attendance = data.attendance.firstOrNull { it.occurrenceKey == occurrenceKey }
+                        Text(
+                            attendance?.let { "Recorded: ${it.status.titleCase()} · tap to correct" } ?: "Mark this class",
+                            color = attendance?.let { statusColor(it.status) } ?: TextMuted,
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            listOf(
+                                "Attend" to "attended",
+                                "Leave" to "leave",
+                                "Missed" to "missed",
+                                "Bunked" to "bunked"
+                            ).forEach { (label, status) ->
+                                val selected = attendance?.status == status
+                                FilledTonalButton(
+                                    onClick = {
+                                        onData(data.copy(attendance =
+                                            TimetableOperations.recordOccurrence(data.attendance, item, date, status)
+                                        ))
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 2.dp, vertical = 6.dp),
+                                    colors = ButtonDefaults.filledTonalButtonColors(
+                                        containerColor = if (selected) Primary else PanelRaised,
+                                        contentColor = if (selected) Ink else TextMain
+                                    )
+                                ) { Text(label, maxLines = 1, fontSize = 10.sp) }
+                            }
+                        }
                         if (index != classes.lastIndex) ThinDivider()
                     }
                 }
@@ -927,17 +1153,35 @@ private fun TimetableScreen(
         }
     }
     if (showForm) TimetableFormDialog(
+        subjects = subjects,
         onDismiss = { showForm = false },
         onSave = { entry ->
-            onData(data.copy(timetable = (data.timetable + entry).toMutableList()))
+            onData(data.copy(timetable = TimetableOperations.merge(data.timetable, listOf(entry))))
             showForm = false
+        }
+    )
+    if (showSubjectForm) SubjectFormDialog(
+        initial = editingSubject,
+        existing = data.subjects,
+        onDismiss = { showSubjectForm = false },
+        onSave = { subject ->
+            val changed = if (editingSubject == null) {
+                upsertDynamicSubject(data.subjects, subject.name, subject.courseCode).first
+            } else {
+                data.subjects.map {
+                    if (it.code == editingSubject?.code) subject.copy(code = it.code) else it
+                }
+            }
+            onData(data.copy(subjects = changed.toMutableList()))
+            showSubjectForm = false
         }
     )
 }
 
 @Composable
 private fun ReportsScreen(data: TrackerData) {
-    var selectedCode by remember { mutableStateOf(SemesterSubjects.all.first().code) }
+    val subjects = data.subjects.activeSubjects().ifEmpty { SemesterSubjects.legacy }
+    var selectedCode by remember(subjects) { mutableStateOf(subjects.firstOrNull()?.code.orEmpty()) }
     var target by remember { mutableStateOf("75") }
     var futureClasses by remember { mutableStateOf("0") }
     var month by remember { mutableStateOf(today().take(7)) }
@@ -950,14 +1194,15 @@ private fun ReportsScreen(data: TrackerData) {
             CardBlock {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     SectionHeading("Safe-bunk planner", "Set a target and upcoming class count")
-                    TrackerDropdown("Subject", SemesterSubjects.all.map { it.name }, SemesterSubjects.all.indexOfFirst { it.code == selectedCode }.coerceAtLeast(0)) {
-                        selectedCode = SemesterSubjects.all[it].code
+                    if (subjects.isEmpty()) Text("Add subjects in Timetable first.", color = TextMuted)
+                    else TrackerDropdown("Subject", subjects.map { it.name }, subjects.indexOfFirst { it.code == selectedCode }.coerceAtLeast(0)) {
+                        selectedCode = subjects[it].code
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         OutlinedTextField(target, { target = it }, label = { Text("Target %") }, modifier = Modifier.weight(1f), singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal))
                         OutlinedTextField(futureClasses, { futureClasses = it }, label = { Text("Future classes") }, modifier = Modifier.weight(1f), singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
                     }
-                    Button(onClick = {
+                    Button(enabled = subjects.isNotEmpty(), onClick = {
                         val goal = target.toDoubleOrNull()
                         val upcoming = futureClasses.toIntOrNull()
                         message = if (goal == null || goal !in 1.0..100.0 || upcoming == null || upcoming < 0) {
@@ -985,7 +1230,7 @@ private fun ReportsScreen(data: TrackerData) {
                     } else {
                         Text("${percent(monthlyPresent, monthly.size)}%", color = Primary, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
                         Text("$monthlyPresent attended · ${monthly.size - monthlyPresent} absences · ${monthly.size} total", color = TextMuted)
-                        SemesterSubjects.all.forEach { subject ->
+                        subjects.forEach { subject ->
                             val rows = monthly.filter { it.subject == subject.code }
                             if (rows.isNotEmpty()) {
                                 Text("${subject.name}: ${rows.count { it.status == "attended" }}/${rows.size} attended", color = TextMain, style = MaterialTheme.typography.bodySmall)
@@ -1005,9 +1250,16 @@ private fun TasksScreen(
     confirmDelete: (String, () -> Unit) -> Unit
 ) {
     var showForm by remember { mutableStateOf(false) }
+    val subjects = data.subjects.activeSubjects().ifEmpty { SemesterSubjects.legacy }
     ResponsiveList {
         item { PageIntro("COURSEWORK", "Assignments & practicals", "Keep coursework scores separate from your exam marks.") }
-        item { Button(onClick = { showForm = true }, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Rounded.Assignment, null); Spacer(Modifier.width(8.dp)); Text("Add assignment or practical") } }
+        item {
+            Button(onClick = { showForm = true }, enabled = subjects.isNotEmpty(), modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Rounded.Assignment, null)
+                Spacer(Modifier.width(8.dp))
+                Text("Add assignment or practical")
+            }
+        }
         if (data.assessments.isEmpty()) {
             item {
                 EmptyCard("No coursework yet", "Add your first assignment or practical score here.", Icons.Rounded.Assignment, "Add coursework") {
@@ -1023,7 +1275,7 @@ private fun TasksScreen(
                     }
                     Column(Modifier.weight(1f)) {
                         Text(task.title, color = TextMain, fontWeight = FontWeight.SemiBold)
-                        Text("${task.type.titleCase()} · ${subjectName(task.subject)} · ${task.date}", color = TextMuted, style = MaterialTheme.typography.bodySmall)
+                        Text("${task.type.titleCase()} · ${subjectName(task.subject, data.subjects)} · ${task.date}", color = TextMuted, style = MaterialTheme.typography.bodySmall)
                     }
                     Column(horizontalAlignment = Alignment.End) {
                         Text("${task.obtained.displayScore()}/${task.maximum.displayScore()}", color = Primary, fontWeight = FontWeight.Bold)
@@ -1037,6 +1289,7 @@ private fun TasksScreen(
         }
     }
     if (showForm) AssessmentFormDialog(
+        subjects = subjects,
         onDismiss = { showForm = false },
         onSave = { assessment ->
             onData(data.copy(assessments = (data.assessments + assessment).toMutableList()))
@@ -1083,7 +1336,181 @@ private fun BackupScreen(export: () -> Unit, import: () -> Unit, reset: () -> Un
 }
 
 @Composable
-private fun AttendanceFormDialog(onDismiss: () -> Unit, onSave: (AttendanceRecord) -> Unit) {
+private fun TimetableImportPreviewDialog(
+    initial: List<TimetableDraft>,
+    subjects: List<Subject>,
+    onDismiss: () -> Unit,
+    onSave: (List<TimetableDraft>) -> Boolean
+) {
+    var rows by remember(initial) { mutableStateOf(initial) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    fun update(index: Int, transform: (TimetableDraft) -> TimetableDraft) {
+        rows = rows.mapIndexed { i, row -> if (i == index) transform(row) else row }
+        error = null
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Review timetable", color = TextMain) },
+        text = {
+            Column(
+                Modifier.fillMaxWidth().heightIn(max = 520.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    "Review every detected field before saving. Existing timetable entries are kept and duplicates are skipped.",
+                    color = TextMuted,
+                    style = MaterialTheme.typography.bodySmall
+                )
+                if (rows.isEmpty()) EmptyCard("No class rows detected", "OCR could not identify a timetable. Cancel and try a clearer photo.", Icons.Rounded.EventNote)
+                rows.forEachIndexed { index, row ->
+                    Surface(color = Panel, shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("Class ${index + 1}", color = TextMain, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                                TextButton(onClick = { rows = rows.filterIndexed { i, _ -> i != index } }) {
+                                    Text("Remove", color = Rose)
+                                }
+                            }
+                            Text("Detected: ${row.sourceText}", color = TextMuted, style = MaterialTheme.typography.bodySmall)
+                            val match = subjects.firstOrNull {
+                                normalizeSubjectName(it.name) == normalizeSubjectName(row.subject) ||
+                                    (!row.subjectCode.isNullOrBlank() && it.courseCode.equals(row.subjectCode, true))
+                            }
+                            if (match != null) Text("Matches existing subject: ${match.name}", color = Mint, style = MaterialTheme.typography.labelSmall)
+                            OutlinedTextField(
+                                row.subject,
+                                { value -> update(index) { it.copy(subject = value, uncertainFields = if (value.isBlank()) it.uncertainFields + "subject" else it.uncertainFields - "subject") } },
+                                label = { Text(if ("subject" in row.uncertainFields) "Subject · review" else "Subject") },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true,
+                                isError = row.subject.isBlank() || "subject" in row.uncertainFields
+                            )
+                            OutlinedTextField(
+                                row.subjectCode.orEmpty(),
+                                { value -> update(index) { it.copy(subjectCode = value.ifBlank { null }) } },
+                                label = { Text("Subject code (optional)") },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true
+                            )
+                            OutlinedTextField(
+                                row.room,
+                                { value -> update(index) { it.copy(room = value) } },
+                                label = { Text("Room (optional)") },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true
+                            )
+                            val dayIndex = SemesterSubjects.days.indexOf(row.day).coerceAtLeast(0)
+                            TrackerDropdown(
+                                if ("day" in row.uncertainFields) "Day · review" else "Day",
+                                SemesterSubjects.days,
+                                dayIndex
+                            ) { value ->
+                                update(index) { it.copy(day = SemesterSubjects.days[value], uncertainFields = it.uncertainFields - "day") }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    row.start,
+                                    { value -> update(index) { it.copy(start = value, uncertainFields = if (validTime(value)) it.uncertainFields - "start" else it.uncertainFields + "start") } },
+                                    label = { Text("Start") },
+                                    modifier = Modifier.weight(1f),
+                                    singleLine = true,
+                                    isError = !validTime(row.start)
+                                )
+                                OutlinedTextField(
+                                    row.end,
+                                    { value -> update(index) { it.copy(end = value, uncertainFields = if (validTime(value)) it.uncertainFields - "end" else it.uncertainFields + "end") } },
+                                    label = { Text("End") },
+                                    modifier = Modifier.weight(1f),
+                                    singleLine = true,
+                                    isError = !validTime(row.end)
+                                )
+                            }
+                            if (row.uncertainFields.isNotEmpty()) {
+                                Text(
+                                    "Review highlighted fields: ${row.uncertainFields.joinToString()}",
+                                    color = Gold,
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        }
+                    }
+                }
+                error?.let { Text(it, color = Rose, style = MaterialTheme.typography.bodySmall) }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = rows.isNotEmpty(),
+                onClick = {
+                    val invalid = rows.any {
+                        it.subject.isBlank() ||
+                            it.day !in SemesterSubjects.days ||
+                            !validTime(it.start) ||
+                            !validTime(it.end) ||
+                            it.end <= it.start
+                    }
+                    if (rows.any { it.uncertainFields.isNotEmpty() }) {
+                        error = "Review every highlighted field before saving."
+                    } else if (invalid) {
+                        error = "Check subject, day and valid class times."
+                    } else onSave(rows)
+                }
+            ) { Text("Confirm & merge") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+        containerColor = PanelRaised,
+        titleContentColor = TextMain,
+        textContentColor = TextMuted
+    )
+}
+
+@Composable
+private fun SubjectFormDialog(
+    initial: Subject?,
+    existing: List<Subject>,
+    onDismiss: () -> Unit,
+    onSave: (Subject) -> Unit
+) {
+    var name by remember(initial) { mutableStateOf(initial?.name.orEmpty()) }
+    var code by remember(initial) { mutableStateOf(initial?.courseCode.orEmpty()) }
+    var error by remember { mutableStateOf<String?>(null) }
+    FormDialog(
+        title = if (initial == null) "Add subject" else "Edit subject",
+        dismiss = onDismiss,
+        confirm = {
+            val cleanCode = code.trim()
+            val duplicate = existing.firstOrNull {
+                it.code != initial?.code &&
+                    (normalizeSubjectName(it.name) == normalizeSubjectName(name) ||
+                        (cleanCode.isNotEmpty() && it.courseCode.equals(cleanCode, true)))
+            }
+            when {
+                name.isBlank() -> error = "Enter a subject name."
+                duplicate != null -> error = "That subject already exists."
+                else -> onSave(Subject(
+                    code = initial?.code ?: "subject-${java.util.UUID.randomUUID()}",
+                    name = name.trim(),
+                    kind = initial?.kind ?: "Subject",
+                    internalOnly = initial?.internalOnly ?: false,
+                    courseCode = cleanCode.ifBlank { null }
+                ))
+            }
+        }
+    ) {
+        OutlinedTextField(name, { name = it; error = null }, label = { Text("Subject name") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+        OutlinedTextField(code, { code = it; error = null }, label = { Text("Subject code (optional)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+        error?.let { Text(it, color = Rose, style = MaterialTheme.typography.bodySmall) }
+    }
+}
+
+@Composable
+private fun AttendanceFormDialog(
+    subjects: List<Subject>,
+    onDismiss: () -> Unit,
+    onSave: (AttendanceRecord) -> Unit
+) {
     var subjectIndex by remember { mutableStateOf(0) }
     var statusIndex by remember { mutableStateOf(0) }
     var date by remember { mutableStateOf(today()) }
@@ -1093,9 +1520,9 @@ private fun AttendanceFormDialog(onDismiss: () -> Unit, onSave: (AttendanceRecor
     FormDialog(title = "Record attendance", dismiss = onDismiss, confirm = {
         val parsed = validateDate(date)
         if (parsed == null) error = "Choose a valid date."
-        else onSave(AttendanceRecord(System.currentTimeMillis(), SemesterSubjects.all[subjectIndex].code, parsed, SemesterSubjects.statuses[statusIndex].lowercase(), note.trim()))
+        else if (subjects.isNotEmpty()) onSave(AttendanceRecord(System.currentTimeMillis(), subjects[subjectIndex].code, parsed, SemesterSubjects.statuses[statusIndex].lowercase(), note.trim()))
     }) {
-        TrackerDropdown("Subject", SemesterSubjects.all.map { it.name }, subjectIndex) { subjectIndex = it }
+        TrackerDropdown("Subject", subjects.map { it.name }, subjectIndex) { subjectIndex = it }
         TrackerDropdown("Class status", SemesterSubjects.statuses, statusIndex) { statusIndex = it }
         OutlinedTextField(
             date, { date = it; error = null }, label = { Text("Date (YYYY-MM-DD)") }, modifier = Modifier.fillMaxWidth(),
@@ -1109,7 +1536,11 @@ private fun AttendanceFormDialog(onDismiss: () -> Unit, onSave: (AttendanceRecor
 }
 
 @Composable
-private fun TimetableFormDialog(onDismiss: () -> Unit, onSave: (TimetableEntry) -> Unit) {
+private fun TimetableFormDialog(
+    subjects: List<Subject>,
+    onDismiss: () -> Unit,
+    onSave: (TimetableEntry) -> Unit
+) {
     var subjectIndex by remember { mutableStateOf(0) }
     var dayIndex by remember { mutableStateOf(0) }
     var start by remember { mutableStateOf("") }
@@ -1118,9 +1549,17 @@ private fun TimetableFormDialog(onDismiss: () -> Unit, onSave: (TimetableEntry) 
     var error by remember { mutableStateOf<String?>(null) }
     FormDialog(title = "Add to timetable", dismiss = onDismiss, confirm = {
         if (!validTime(start) || !validTime(end) || end <= start) error = "Enter valid times; end must be after start."
-        else onSave(TimetableEntry(System.currentTimeMillis(), SemesterSubjects.all[subjectIndex].code, SemesterSubjects.days[dayIndex], start, end, note.trim()))
+        else if (subjects.isNotEmpty()) onSave(TimetableEntry(
+            System.currentTimeMillis(),
+            subjects[subjectIndex].code,
+            SemesterSubjects.days[dayIndex],
+            start,
+            end,
+            note.trim(),
+            room = note.trim()
+        ))
     }) {
-        TrackerDropdown("Subject", SemesterSubjects.all.map { it.name }, subjectIndex) { subjectIndex = it }
+        TrackerDropdown("Subject", subjects.map { it.name }, subjectIndex) { subjectIndex = it }
         TrackerDropdown("Day", SemesterSubjects.days, dayIndex) { dayIndex = it }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             OutlinedTextField(start, { start = it }, label = { Text("Start (HH:MM)") }, modifier = Modifier.weight(1f), singleLine = true)
@@ -1132,7 +1571,11 @@ private fun TimetableFormDialog(onDismiss: () -> Unit, onSave: (TimetableEntry) 
 }
 
 @Composable
-private fun AssessmentFormDialog(onDismiss: () -> Unit, onSave: (Assessment) -> Unit) {
+private fun AssessmentFormDialog(
+    subjects: List<Subject>,
+    onDismiss: () -> Unit,
+    onSave: (Assessment) -> Unit
+) {
     var subjectIndex by remember { mutableStateOf(0) }
     var typeIndex by remember { mutableStateOf(0) }
     var title by remember { mutableStateOf("") }
@@ -1148,10 +1591,18 @@ private fun AssessmentFormDialog(onDismiss: () -> Unit, onSave: (Assessment) -> 
         if (title.isBlank() || score == null || max == null || max <= 0 || score < 0 || score > max || parsed == null) {
             error = "Enter a title, valid date and marks within the maximum."
         } else {
-            onSave(Assessment(System.currentTimeMillis(), SemesterSubjects.all[subjectIndex].code, listOf("assignment", "practical")[typeIndex], title.trim(), score, max, parsed))
+            if (subjects.isNotEmpty()) onSave(Assessment(
+                System.currentTimeMillis(),
+                subjects[subjectIndex].code,
+                listOf("assignment", "practical")[typeIndex],
+                title.trim(),
+                score,
+                max,
+                parsed
+            ))
         }
     }) {
-        TrackerDropdown("Subject", SemesterSubjects.all.map { it.name }, subjectIndex) { subjectIndex = it }
+        TrackerDropdown("Subject", subjects.map { it.name }, subjectIndex) { subjectIndex = it }
         TrackerDropdown("Type", listOf("Assignment", "Practical"), typeIndex) { typeIndex = it }
         OutlinedTextField(title, { title = it }, label = { Text("Title") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1349,8 +1800,8 @@ private fun statusColor(status: String): Color = when (status.lowercase()) {
     else -> Gold
 }
 
-private fun subjectName(code: String): String =
-    SemesterSubjects.all.firstOrNull { it.code == code }?.name ?: code
+private fun subjectName(code: String, subjects: List<Subject> = emptyList()): String =
+    (subjects + SemesterSubjects.legacy).firstOrNull { it.code == code }?.name ?: code
 
 private fun percent(present: Int, total: Int): Int =
     if (total == 0) 0 else (present * 100.0 / total).toInt().coerceIn(0, 100)
@@ -1398,7 +1849,7 @@ private fun safeBunkMessage(data: TrackerData, code: String, targetPercent: Doub
     val records = data.attendance.filter { it.subject == code }
     val present = records.count { it.status == "attended" }
     val total = records.size
-    if (total == 0) return "Record some classes for ${subjectName(code)} first."
+    if (total == 0) return "Record some classes for ${subjectName(code, data.subjects)} first."
     val target = targetPercent / 100.0
     if (target == 1.0 && present < total) return "A 100% target cannot be reached after an absence has been recorded."
     val possibleAbsences = if (target == 1.0) 0 else
