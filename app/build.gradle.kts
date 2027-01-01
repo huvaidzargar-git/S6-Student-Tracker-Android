@@ -9,13 +9,14 @@ val releaseStorePassword = providers.environmentVariable("ANDROID_KEYSTORE_PASSW
 val releaseKeyAlias = providers.environmentVariable("ANDROID_KEY_ALIAS").orNull
 val releaseKeyPassword = providers.environmentVariable("ANDROID_KEY_PASSWORD").orNull
 val versionCodeInput = providers.environmentVariable("ANDROID_VERSION_CODE").orNull
+const val minimumUpdateVersionCode = 9
 val appVersionCode = if (versionCodeInput == null) {
-    2
+    minimumUpdateVersionCode + 1
 } else {
-    versionCodeInput.toIntOrNull()?.takeIf { it > 0 }
-        ?: error("ANDROID_VERSION_CODE must be a positive integer.")
+    versionCodeInput.toIntOrNull()?.takeIf { it > minimumUpdateVersionCode }
+        ?: error("ANDROID_VERSION_CODE must be greater than the v2.0 version code ($minimumUpdateVersionCode).")
 }
-val appVersionName = providers.environmentVariable("ANDROID_VERSION_NAME").orNull ?: "2.0"
+val appVersionName = providers.environmentVariable("ANDROID_VERSION_NAME").orNull ?: "2.1"
 val hasReleaseSigning = !releaseStorePath.isNullOrBlank() &&
     !releaseStorePassword.isNullOrBlank() &&
     !releaseKeyAlias.isNullOrBlank() &&
