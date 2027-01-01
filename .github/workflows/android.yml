@@ -5,13 +5,19 @@ on:
     branches: [main]
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      copy_verified_release_artifact:
+        description: Copy the already-verified v2.1 release APK without rebuilding
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   debug:
-    if: github.ref_type == 'branch'
+    if: github.ref_type == 'branch' && inputs.copy_verified_release_artifact != true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -33,7 +39,7 @@ jobs:
           path: app/build/outputs/apk/debug/app-debug.apk
 
   release-validation:
-    if: github.event_name == 'workflow_dispatch' && github.ref_type == 'branch'
+    if: github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && inputs.copy_verified_release_artifact != true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -83,6 +89,32 @@ jobs:
         with:
           name: student-tracker-release-validation
           path: app/build/outputs/apk/release/app-release.apk
+
+  copy-verified-release-artifact:
+    if: github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && inputs.copy_verified_release_artifact == true
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Download verified release APK
+        uses: actions/download-artifact@v4
+        with:
+          name: student-tracker-release-validation
+          path: verified-release
+          run-id: 53092059947
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          repository: ${{ github.repository }}
+      - name: Verify copied APK bytes
+        env:
+          EXPECTED_APK_SHA256: 8a5b41c66d82f032de779d930bf9b4a38b81db5afdb1a19c6d6ac2a081565530
+        run: |
+          echo "$EXPECTED_APK_SHA256  verified-release/app-release.apk" | sha256sum --check
+      - uses: actions/upload-artifact@v4
+        with:
+          name: student-tracker-v2.1-release-validation
+          path: verified-release/app-release.apk
+          retention-days: 30
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
