@@ -68,6 +68,7 @@ jobs:
       - name: Verify release signature and certificate
         env:
           EXPECTED_CERT_SHA256: 8271f8c10276c542e90b84ba1499f34c9777bb32b16ffdbfc494f86e6109195d
+          ANDROID_VERSION_CODE: ${{ github.run_number }}
         run: |
           APK=app/build/outputs/apk/release/app-release.apk
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$APK"

@@ -9,7 +9,7 @@ val releaseStorePassword = providers.environmentVariable("ANDROID_KEYSTORE_PASSW
 val releaseKeyAlias = providers.environmentVariable("ANDROID_KEY_ALIAS").orNull
 val releaseKeyPassword = providers.environmentVariable("ANDROID_KEY_PASSWORD").orNull
 val versionCodeInput = providers.environmentVariable("ANDROID_VERSION_CODE").orNull
-const val minimumUpdateVersionCode = 9
+val minimumUpdateVersionCode = 9
 val appVersionCode = if (versionCodeInput == null) {
     minimumUpdateVersionCode + 1
 } else {
